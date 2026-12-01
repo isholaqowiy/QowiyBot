@@ -6,6 +6,7 @@ from telethon.sessions import StringSession
 from telethon.tl.types import (
     MessageMediaPhoto,
     MessageMediaDocument,
+    MessageMediaWebPage,
 )
 from telethon.errors import (
     SessionExpiredError,
@@ -79,6 +80,47 @@ BLOCKED_IMAGE_PHRASES = [
     r"promo",
 ]
 
+# --- PROMO / EVENT / NON-SIGNAL CONTENT (blocked for text AND images) ---
+# Anything matching these is never copied, whether it arrives as plain
+# text, a photo caption, or an album caption.
+BLOCKED_PROMO_PHRASES = [
+    r"\bzoom\b",
+    r"webinar",
+    r"masterclass",
+    r"mentor[ií]a",
+    r"\benlace\b",
+    r"\blink\b",
+    r"mandaremos",
+    r"compartamos",
+    r"no se lo pierdan",
+    r"no te lo pierdas",
+    r"(operar|operamos|operaremos|clase|sesi[oó]n)\s+en\s+vivo",
+    r"buena oportunidad en el mercado",
+    r"cuenta\s+demo",
+    r"nueva\s+herramienta",
+    r"\bherramienta\b",
+    r"nuestro\s+indicador",
+    r"indicador\s+oficial",
+    r"\bcomunidad\b",
+    r"unificaci[oó]n",
+    r"\bcanales\b",
+    r"hora\s+rd",
+    r"sorteo",
+    r"giveaway",
+    r"\bregalo\b",
+    r"\bbono\b",
+    r"\boferta\b",
+    r"\binvit",
+    r"\breferid",
+    r"whatsapp",
+    r"instagram",
+    r"youtube",
+    r"tiktok",
+    r"facebook",
+    r"membres[ií]a",
+    r"\bvip\b",
+]
+
 # --- VALID MESSAGES TO COPY ---
 ALLOWED_PATTERNS = [
     r"señal lista",
@@ -134,11 +176,17 @@ ALLOWED_PATTERNS = [
     r"hit tp",
 ]
 
+# --- STRICT "REAL SIGNAL" TEST (used for every image) ---
+_INSTRUMENT = r"(?:xauusd|xau/usd|xau|oro|gold|eurusd|gbpusd|usdjpy)"
+_DIRECTION = r"(?:vender|comprar|sell|buy|venta|compra)"
+_RE_FLAGS = re.IGNORECASE | re.DOTALL
+
 # --- SYSTEM VARIABLES ---
 SETTINGS = {
     "ai_translate": False,
     "target_language": "es",
     "paused": False,
+    "allow_photos": True,
     "custom_replacements": {},
     "blocked_words": [],
 }
@@ -346,6 +394,18 @@ def is_blocked_image(text):
     return False
 
 
+def is_promo_content(text):
+    """True for Zoom invites, community/indicator ads, giveaways,
+    demo-account posts, social links, etc. Never copied."""
+    if not text:
+        return False
+    for phrase in BLOCKED_PROMO_PHRASES:
+        if re.search(phrase, text, re.IGNORECASE):
+            print(f"🚫 Promo/event content blocked: {phrase}")
+            return True
+    return False
+
+
 def is_allowed_message(text):
     if not text:
         return False
@@ -353,6 +413,54 @@ def is_allowed_message(text):
         if re.search(pattern, text, re.IGNORECASE):
             return True
     return False
+
+
+def is_strong_signal(text):
+    """Much stricter than is_allowed_message. True only when the text
+    clearly describes a real trade: direction + instrument/levels,
+    SL + TP levels, entry + levels, or a TP update such as 'TP1'."""
+    if not text:
+        return False
+    has_direction = re.search(rf"\b{_DIRECTION}\b", text, _RE_FLAGS)
+    has_instrument = re.search(rf"\b{_INSTRUMENT}\b", text, _RE_FLAGS)
+    has_sl = re.search(
+        r"\b(?:sl|stop\s*loss)\b\s*:?\s*\d{3,}", text, _RE_FLAGS
+    )
+    has_tp = re.search(
+        r"\b(?:tp\s*\d?|take\s*profit)\b\s*:?\s*\d{3,}",
+        text, _RE_FLAGS
+    )
+    has_entry = re.search(
+        r"\b(?:entrada|entrar|entry|reentrada)\b\s*:?\s*\d{3,}",
+        text, _RE_FLAGS
+    )
+    tp_update = re.search(r"\btp\s*\d\b", text, _RE_FLAGS)
+
+    if has_direction and (
+        has_instrument or has_sl or has_tp or has_entry
+    ):
+        return True
+    if has_sl and has_tp:
+        return True
+    if has_entry and (has_sl or has_tp):
+        return True
+    if tp_update:
+        return True
+    return False
+
+
+def is_valid_signal_photo_caption(text):
+    """An image is copied ONLY if its caption is a real trade signal
+    (MT5 chart with its signal/update text) and is not promo."""
+    if not text:
+        return False
+    if is_promo_content(text):
+        return False
+    if is_blocked_image(text):
+        return False
+    if not is_allowed_message(text):
+        return False
+    return is_strong_signal(text)
 
 
 def is_blocked_word_found(text):
@@ -454,6 +562,9 @@ async def command_menu(event):
             "**⏯ Control:**\n"
             "➡️ `/pause` - Pause all copying\n"
             "➡️ `/resume` - Resume copying\n\n"
+            "**🖼 Images:**\n"
+            "➡️ `/photos on` - Copy signal chart images\n"
+            "➡️ `/photos off` - Never copy any image\n\n"
             "**🌐 Translation:**\n"
             "➡️ `/ai on` - Enable translation\n"
             "➡️ `/ai off` - Disable translation\n"
@@ -484,10 +595,15 @@ async def command_menu(event):
         translate = (
             "✅ ON" if SETTINGS["ai_translate"] else "🛑 OFF"
         )
+        photos = (
+            "✅ Signal charts only"
+            if SETTINGS["allow_photos"] else "🛑 OFF"
+        )
         await event.respond(
             f"📊 **Current System Status:**\n\n"
             f"• Bot State: `{paused}`\n"
             f"• Translation: `{translate}`\n"
+            f"• Images: `{photos}`\n"
             f"• Language: "
             f"`{SETTINGS['target_language'].upper()}`\n"
             f"• Custom Replacements: "
@@ -511,6 +627,19 @@ async def command_menu(event):
         await event.respond(
             "▶️ **Bot Resumed.**\n"
             "Copying signals again."
+        )
+
+    elif command == "/photos on":
+        SETTINGS["allow_photos"] = True
+        await event.respond(
+            "✅ **Images ON** — only real signal charts "
+            "are copied."
+        )
+
+    elif command == "/photos off":
+        SETTINGS["allow_photos"] = False
+        await event.respond(
+            "🛑 **Images OFF** — no image will be copied."
         )
 
     elif command == "/ai on":
@@ -638,26 +767,36 @@ async def album_handler(event):
     if not destination_id:
         return
 
+    if not SETTINGS["allow_photos"]:
+        print("⏭️ Skipped album: images are OFF")
+        return
+
     for msg in event.messages:
         if is_audio_message(msg) or is_video_message(msg):
             print("⏭️ Skipped album: audio/video")
             return
 
+    # ANY caption in the album that is promo/event/blocked kills the
+    # whole album. At least one caption must be a real signal.
     caption = None
-    has_valid_caption = False
     for msg in event.messages:
-        if msg.message:
-            raw = msg.message
-            if is_blocked_image(raw):
-                print("⏭️ Skipped album: blocked image")
-                return
-            if is_allowed_message(raw):
-                has_valid_caption = True
-                caption = clean_message(raw)
-                break
+        if not msg.message:
+            continue
+        raw = msg.message
+        if is_promo_content(raw):
+            print("⏭️ Skipped album: promo/event content")
+            return
+        if is_blocked_image(raw):
+            print("⏭️ Skipped album: blocked image")
+            return
+        if is_blocked_word_found(raw):
+            print("⏭️ Skipped album: blocked word")
+            return
+        if caption is None and is_valid_signal_photo_caption(raw):
+            caption = clean_message(raw)
 
-    if not has_valid_caption:
-        print("⏭️ Skipped album: no valid signal caption")
+    if caption is None:
+        print("⏭️ Skipped album: no real signal caption")
         return
 
     media_files = [
@@ -702,26 +841,39 @@ async def replication_engine(event):
         return
 
     raw_text = event.message.message
-    has_media = event.message.media is not None
+    media = event.message.media
+    # A link preview (web page card) is NOT real media — treat it as
+    # plain text so it goes through the normal text filters.
+    has_real_media = (
+        media is not None
+        and not isinstance(media, MessageMediaWebPage)
+    )
     is_photo = is_photo_message(event.message)
 
-    if not raw_text and not has_media:
+    if not raw_text and not has_real_media:
         return
 
-    # Strict photo filtering
+    # Promo / event / non-signal content is never copied.
+    if raw_text and is_promo_content(raw_text):
+        print("⏭️ Skipped: promo/event content")
+        return
+
     if is_photo:
+        # Images: only real signal charts with a real signal caption.
+        if not SETTINGS["allow_photos"]:
+            print("⏭️ Skipped: images are OFF")
+            return
         if not raw_text:
             print("⏭️ Skipped: photo with no caption")
             return
-        if is_blocked_image(raw_text):
-            print("⏭️ Skipped: blocked image")
+        if not is_valid_signal_photo_caption(raw_text):
+            print("⏭️ Skipped: photo is not a real signal")
             return
-        if not is_allowed_message(raw_text):
-            print("⏭️ Skipped: photo not a signal")
+        if is_blocked_word_found(raw_text):
+            print("⏭️ Skipped: blocked word")
             return
-
-    # Text only filtering
-    if not has_media:
+    else:
+        # Plain text, link previews, and captions of other media.
         if not raw_text:
             return
         if not is_allowed_message(raw_text):
@@ -824,7 +976,8 @@ async def main():
     print("\n🚀 Omar Channel Replicator Bot RUNNING!")
     print("📡 HardScalping Room → SCALPING JZ GOLD")
     print("📡 Daytrading Room → DAYTRADING JZ GOLD")
-    print("✏️ Signal format: Omar's custom format\n")
+    print("✏️ Signal format: Omar's custom format")
+    print("🖼 Images: real signal charts only\n")
 
     await asyncio.gather(
         run_client_forever(user_client, "Userbot"),
@@ -835,4 +988,5 @@ async def main():
     )
 
 
-asyncio.run(main())
+if __name__ == "__main__":
+    asyncio.run(main())
