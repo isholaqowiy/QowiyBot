@@ -118,7 +118,8 @@ BLOCKED_PROMO_PHRASES = [
     r"tiktok",
     r"facebook",
     r"membres[ií]a",
-    r"\bvip\b",
+    r"(?:grupo|canal|acceso|plan)\s+vip",
+    r"vip\s+(?:grupo|canal|acceso)",
 ]
 
 # --- VALID MESSAGES TO COPY ---
@@ -174,12 +175,33 @@ ALLOWED_PATTERNS = [
     r"colocar",
     r"super entrada",
     r"hit tp",
+    r"operaci[oó]n",
+    r"posici[oó]n",
+    r"\bpips\b",
+    r"a nuestro favor",
+    r"abierta",
 ]
 
 # --- STRICT "REAL SIGNAL" TEST (used for every image) ---
 _INSTRUMENT = r"(?:xauusd|xau/usd|xau|oro|gold|eurusd|gbpusd|usdjpy)"
 _DIRECTION = r"(?:vender|comprar|sell|buy|venta|compra)"
 _RE_FLAGS = re.IGNORECASE | re.DOTALL
+
+# Real trade-update wording (TP hit, pips in favour, keep it open,
+# move SL / break even, secure profit, partial close). Used so that
+# genuine follow-up images and texts are NOT dropped.
+_UPDATE_PATTERNS = [
+    r"\btp\s*\d?\s*(?:alcanzad[oa]|hit|cumplid[oa]|tocad[oa]|logrado)",
+    r"(?:alcanzad[oa]|cumplid[oa]).{0,20}\btp\s*\d?\b",
+    r"\bsl\s*(?:alcanzad[oa]|hit|tocad[oa])",
+    r"[+]\s*\d+(?:[.,]\d+)?\s*pips?\s+a\s+(?:nuestro|tu|su)\s+favor",
+    r"\bhacia\s+el\s+tp\b",
+    r"(?:no\s+cierren|dejen|mantengan|mantengamos).{0,60}(?:operaci[oó]n|posici[oó]n|entrada)",
+    r"\b(?:break\s*even|breakeven|break\s+en|punto\s+de\s+equilibrio)\b",
+    r"\b(?:mover|muevan|mueve|coloquen?|colocar|poner|pongan)\b.{0,30}\b(?:sl|stop\s*loss|break)\b",
+    r"\basegur\w+.{0,30}(?:ganancias?|parcial|\d+\s*%|pips)",
+    r"\bcerr\w+.{0,30}(?:operaci[oó]n|posici[oó]n|parcial|mitad|50\s*%)",
+]
 
 # --- SYSTEM VARIABLES ---
 SETTINGS = {
@@ -446,6 +468,9 @@ def is_strong_signal(text):
         return True
     if tp_update:
         return True
+    for pattern in _UPDATE_PATTERNS:
+        if re.search(pattern, text, _RE_FLAGS):
+            return True
     return False
 
 
@@ -457,8 +482,6 @@ def is_valid_signal_photo_caption(text):
     if is_promo_content(text):
         return False
     if is_blocked_image(text):
-        return False
-    if not is_allowed_message(text):
         return False
     return is_strong_signal(text)
 
@@ -876,7 +899,10 @@ async def replication_engine(event):
         # Plain text, link previews, and captions of other media.
         if not raw_text:
             return
-        if not is_allowed_message(raw_text):
+        if not (
+            is_allowed_message(raw_text)
+            or is_strong_signal(raw_text)
+        ):
             print("⏭️ Skipped: not allowed message")
             return
         if has_links(raw_text):
