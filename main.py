@@ -1,7 +1,8 @@
 import os
 import re
+import uuid
 import asyncio
-from telethon import TelegramClient, events
+from telethon import TelegramClient, events, Button
 from telethon.sessions import StringSession
 from telethon.tl.types import (
     MessageMediaPhoto,
@@ -12,6 +13,8 @@ from telethon.errors import (
     SessionExpiredError,
     SessionRevokedError,
     AuthKeyUnregisteredError,
+    MessageNotModifiedError,
+    MessageIdInvalidError,
 )
 from deep_translator import GoogleTranslator
 
@@ -219,6 +222,127 @@ user_client = TelegramClient(
     StringSession(SESSION_STRING), API_ID, API_HASH
 )
 bot_client = TelegramClient(StringSession(), API_ID, API_HASH)
+
+
+# -------------------------------------------------------------------
+# PERSISTENT, SHARED PAUSE STATE
+# -------------------------------------------------------------------
+# The pause flag used to live only in memory, so any restart or
+# redeploy (or a second running copy of the bot) silently went back
+# to "running". It is now ALSO saved in the userbot account's Saved
+# Messages and re-read every few seconds, so /pause survives restarts
+# and applies to every running copy. The local flag is always set
+# FIRST, so a pause takes effect instantly even if saving is slow.
+INSTANCE_ID = uuid.uuid4().hex[:6]
+STATE_TAG = "MIRRORFLOW_OMAR_STATE"
+_state_msg_id = None
+_state_lock = asyncio.Lock()
+_dirty = None  # pause value not yet saved (None = nothing pending)
+
+
+async def _find_state_message():
+    global _state_msg_id
+    async for msg in user_client.iter_messages("me", limit=200):
+        if msg.message and msg.message.startswith(STATE_TAG):
+            _state_msg_id = msg.id
+            return msg
+    return None
+
+
+async def _write_state(paused):
+    global _state_msg_id
+    text = f"{STATE_TAG} paused={1 if paused else 0}"
+    if _state_msg_id:
+        try:
+            await user_client.edit_message("me", _state_msg_id, text)
+            return
+        except MessageNotModifiedError:
+            return
+        except MessageIdInvalidError:
+            # The saved message was deleted: create a fresh one below.
+            # (Any other error is raised so it is retried on the SAME
+            # message instead of creating duplicates.)
+            _state_msg_id = None
+    sent = await user_client.send_message("me", text)
+    _state_msg_id = sent.id
+
+
+async def _flush_dirty():
+    global _dirty
+    if _dirty is None:
+        return
+    value = _dirty
+    try:
+        async with _state_lock:
+            await asyncio.wait_for(_write_state(value), timeout=10)
+        if _dirty == value:
+            _dirty = None
+    except Exception as e:
+        print(f"⚠️ Pause state not saved yet "
+              f"(local pause is active, will retry): {e}")
+
+
+async def set_paused(value):
+    """Apply pause/resume instantly, then persist it."""
+    global _dirty
+    SETTINGS["paused"] = value
+    _dirty = value
+    await _flush_dirty()
+
+
+async def load_pause_state():
+    """On startup, restore the last pause/resume choice."""
+    global _dirty
+    try:
+        msg = await asyncio.wait_for(_find_state_message(), timeout=30)
+        if msg:
+            SETTINGS["paused"] = "paused=1" in msg.message
+            state = "PAUSED" if SETTINGS["paused"] else "RUNNING"
+            print(f"💾 Pause state restored: {state}")
+        else:
+            _dirty = SETTINGS["paused"]
+            await _flush_dirty()
+            print("💾 Pause state initialised: RUNNING")
+    except Exception as e:
+        print(f"⚠️ Could not load pause state (starting as is): {e}")
+
+
+async def pause_sync_loop(interval=10):
+    """Keep every running copy in step with the saved pause state."""
+    global _dirty, _state_msg_id
+    while True:
+        await asyncio.sleep(interval)
+        try:
+            if _dirty is not None:
+                await _flush_dirty()
+                continue
+            async with _state_lock:
+                if _state_msg_id is None:
+                    msg = await asyncio.wait_for(
+                        _find_state_message(), timeout=15
+                    )
+                else:
+                    msg = await asyncio.wait_for(
+                        user_client.get_messages("me", ids=_state_msg_id),
+                        timeout=15,
+                    )
+            if _dirty is not None:
+                continue
+            if msg is None or not getattr(msg, "message", None) \
+                    or not msg.message.startswith(STATE_TAG):
+                # Saved message was deleted: write the current state back.
+                _state_msg_id = None
+                _dirty = SETTINGS["paused"]
+                continue
+            remote = "paused=1" in msg.message
+            if remote != SETTINGS["paused"]:
+                SETTINGS["paused"] = remote
+                label = "PAUSED" if remote else "RESUMED"
+                print(f"🔄 Pause state synced from saved state: {label}")
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            print(f"⚠️ Pause sync check failed (will retry): {e}")
 
 
 # -------------------------------------------------------------------
@@ -553,14 +677,71 @@ def clean_message(text):
 
 
 # -------------------------------------------------------------------
+# CONTROL PANEL (Pause / Resume / Status buttons)
+# -------------------------------------------------------------------
+def control_buttons():
+    return [
+        [
+            Button.inline("⏸ Pause", b"pause"),
+            Button.inline("▶️ Resume", b"resume"),
+        ],
+        [Button.inline("📊 Status", b"status")],
+    ]
+
+
+def panel_text(detailed=False):
+    state = (
+        "⏸ PAUSED — nothing is being copied"
+        if SETTINGS["paused"] else "▶️ RUNNING — copying signals"
+    )
+    text = (
+        f"🎛 **Control Panel**\n\n"
+        f"• Bot State: `{state}`\n"
+        f"• Instance: `{INSTANCE_ID}`"
+    )
+    if detailed:
+        translate = (
+            "✅ ON" if SETTINGS["ai_translate"] else "🛑 OFF"
+        )
+        photos = (
+            "✅ Signal charts only"
+            if SETTINGS["allow_photos"] else "🛑 OFF"
+        )
+        text += (
+            f"\n• Translation: `{translate}`"
+            f"\n• Images: `{photos}`"
+            f"\n• Blocked Words: `{len(SETTINGS['blocked_words'])}`"
+            f"\n\n📡 **Routing:**"
+            f"\n• HardScalping Room → SCALPING JZ GOLD"
+            f"\n• Daytrading Room → DAYTRADING JZ GOLD"
+        )
+    return text
+
+
+async def safe_edit(event, text, buttons=None):
+    try:
+        await event.edit(text, buttons=buttons)
+    except Exception as e:
+        if "not modified" in str(e).lower():
+            pass
+        else:
+            print(f"Edit error: {e}")
+
+
+# -------------------------------------------------------------------
 # COMMAND HANDLER
 # -------------------------------------------------------------------
 @bot_client.on(events.NewMessage(pattern=r'^/'))
 async def command_menu(event):
     if not is_authorized(event.sender_id):
+        print(f"⛔ Ignored command from unauthorized user "
+              f"{event.sender_id}")
         return
 
-    command = event.text.strip().lower()
+    # "/pause@MirrorFlowBot" must behave exactly like "/pause".
+    command = re.sub(
+        r'^(/\w+)@\w+', r'\1', event.text.strip().lower()
+    )
     full_text = event.text.strip()
 
     if command == "/start":
@@ -571,7 +752,14 @@ async def command_menu(event):
             "➡️ `/status` - Current bot status\n"
             "➡️ `/pause` - Pause copying\n"
             "➡️ `/resume` - Resume copying\n"
-            "➡️ `/ping` - Check bot is alive"
+            "➡️ `/ping` - Check bot is alive\n"
+            "➡️ `/menu` - Pause / Resume buttons",
+            buttons=control_buttons()
+        )
+
+    elif command == "/menu":
+        await event.respond(
+            panel_text(), buttons=control_buttons()
         )
 
     elif command == "/help":
@@ -608,7 +796,8 @@ async def command_menu(event):
         await event.respond(
             "🏓 **Pong!**\n"
             "✅ Bot is alive and running.\n"
-            "📡 Monitoring both source channels."
+            "📡 Monitoring both source channels.\n"
+            f"🆔 Instance: `{INSTANCE_ID}`"
         )
 
     elif command == "/status":
@@ -625,6 +814,7 @@ async def command_menu(event):
         await event.respond(
             f"📊 **Current System Status:**\n\n"
             f"• Bot State: `{paused}`\n"
+            f"• Instance: `{INSTANCE_ID}`\n"
             f"• Translation: `{translate}`\n"
             f"• Images: `{photos}`\n"
             f"• Language: "
@@ -635,21 +825,29 @@ async def command_menu(event):
             f"`{len(SETTINGS['blocked_words'])}`\n\n"
             f"📡 **Routing:**\n"
             f"• HardScalping Room → SCALPING JZ GOLD\n"
-            f"• Daytrading Room → DAYTRADING JZ GOLD"
+            f"• Daytrading Room → DAYTRADING JZ GOLD",
+            buttons=control_buttons()
         )
 
     elif command == "/pause":
-        SETTINGS["paused"] = True
+        await set_paused(True)
+        print("⏸ PAUSED by command — copying stopped")
         await event.respond(
             "⏸ **Bot Paused.**\n"
-            "Send /resume to restart copying."
+            "Nothing is being copied now.\n"
+            "Send /resume to restart copying.\n"
+            f"🆔 Instance: `{INSTANCE_ID}`",
+            buttons=control_buttons()
         )
 
     elif command == "/resume":
-        SETTINGS["paused"] = False
+        await set_paused(False)
+        print("▶️ RESUMED by command — copying signals again")
         await event.respond(
             "▶️ **Bot Resumed.**\n"
-            "Copying signals again."
+            "Copying signals again.\n"
+            f"🆔 Instance: `{INSTANCE_ID}`",
+            buttons=control_buttons()
         )
 
     elif command == "/photos on":
@@ -778,11 +976,44 @@ async def command_menu(event):
 
 
 # -------------------------------------------------------------------
+# BUTTON HANDLER (Pause / Resume / Status)
+# -------------------------------------------------------------------
+@bot_client.on(events.CallbackQuery())
+async def button_handler(event):
+    if not is_authorized(event.sender_id):
+        await event.answer("❌ Not authorized", alert=True)
+        return
+
+    data = event.data.decode("utf-8")
+
+    if data == "pause":
+        await set_paused(True)
+        print("⏸ PAUSED by button — copying stopped")
+        await event.answer("⏸ Bot paused")
+    elif data == "resume":
+        await set_paused(False)
+        print("▶️ RESUMED by button — copying signals again")
+        await event.answer("▶️ Bot resumed")
+    elif data == "status":
+        await event.answer("📊 Status")
+    else:
+        await event.answer()
+        return
+
+    await safe_edit(
+        event,
+        panel_text(detailed=(data == "status")),
+        buttons=control_buttons(),
+    )
+
+
+# -------------------------------------------------------------------
 # ALBUM HANDLER
 # -------------------------------------------------------------------
 @user_client.on(events.Album(chats=list(CHANNEL_MAP.keys())))
 async def album_handler(event):
     if SETTINGS["paused"]:
+        print("⏸ Skipped album: bot is paused")
         return
 
     source_id = event.chat_id
@@ -845,6 +1076,7 @@ async def album_handler(event):
 @user_client.on(events.NewMessage(chats=list(CHANNEL_MAP.keys())))
 async def replication_engine(event):
     if SETTINGS["paused"]:
+        print("⏸ Skipped message: bot is paused")
         return
 
     source_id = event.chat_id
@@ -993,6 +1225,7 @@ async def main():
         return
 
     print("✅ Userbot connected and authorized.")
+    await load_pause_state()
     print("📡 Source 1: Golden\"HardScalping\"Room")
     print("📡 Source 2: Golden\"Daytrading\"Room")
 
@@ -1005,13 +1238,17 @@ async def main():
     print("✏️ Signal format: Omar's custom format")
     print("🖼 Images: real signal charts only\n")
 
-    await asyncio.gather(
-        run_client_forever(user_client, "Userbot"),
-        run_client_forever(
-            bot_client, "Bot",
-            start_kwargs={"bot_token": BOT_TOKEN}
-        ),
-    )
+    sync_task = asyncio.create_task(pause_sync_loop())
+    try:
+        await asyncio.gather(
+            run_client_forever(user_client, "Userbot"),
+            run_client_forever(
+                bot_client, "Bot",
+                start_kwargs={"bot_token": BOT_TOKEN}
+            ),
+        )
+    finally:
+        sync_task.cancel()
 
 
 if __name__ == "__main__":
